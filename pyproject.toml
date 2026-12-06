@@ -1,0 +1,7 @@
+[project]
+name = "cli-for-exa"
+version = "0.1.0"
+description = "Command-line tool and agent skill for searching the web and reading pages through the Exa API"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []

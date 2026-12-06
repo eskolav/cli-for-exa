@@ -1,0 +1,557 @@
+#!/usr/bin/env python3
+"""exa - search the web and fetch page contents through the Exa API.
+
+Standard library only. Reads the API key from the EXA_API_KEY environment
+variable and never prints it.
+"""
+
+import argparse
+import http.client
+import json
+import math
+import os
+import ssl
+import sys
+import urllib.error
+import urllib.request
+
+API_BASE = "https://api.exa.ai"
+USER_AGENT = "exa-cli/1.0"
+MAX_TIMEOUT = 600
+SYSTEM_CA_BUNDLES = ["/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt"]
+DEFAULT_CONTENTS_MAX_CHARS = 10000
+SEARCH_TYPES = ["auto", "lite", "deep-lite", "deep"]
+CATEGORIES = [
+    "company",
+    "people",
+    "publication",
+    "news",
+    "personal site",
+    "financial report",
+]
+
+
+class UsageError(Exception):
+    """The command line is syntactically valid but does not make sense."""
+
+
+class ApiError(Exception):
+    """The request failed; status is the HTTP status, or None for network errors."""
+
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
+
+# --------------------------------------------------------------------------
+# Command line
+# --------------------------------------------------------------------------
+
+
+def _bounded_int(low, high=None):
+    def convert(value):
+        try:
+            number = int(value)
+        except ValueError:
+            raise argparse.ArgumentTypeError("%r is not an integer" % value)
+        if number < low or (high is not None and number > high):
+            limit = "at least %d" % low if high is None else "between %d and %d" % (low, high)
+            raise argparse.ArgumentTypeError("must be %s" % limit)
+        return number
+
+    return convert
+
+
+def _positive_float(value):
+    try:
+        number = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("%r is not a number" % value)
+    if not math.isfinite(number) or number <= 0 or number > MAX_TIMEOUT:
+        raise argparse.ArgumentTypeError("must be greater than 0 and at most %d" % MAX_TIMEOUT)
+    return number
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="exa",
+        description="Search the web and fetch page contents through the Exa API. "
+        "Needs EXA_API_KEY in the environment.",
+        epilog="Exit codes: 0 ok, 1 API or network failure, 2 usage error or missing key.",
+    )
+    commands = parser.add_subparsers(dest="command", required=True, metavar="{search,contents}")
+
+    shared = argparse.ArgumentParser(add_help=False)
+    shared.add_argument("--json", action="store_true", help="print the raw API response")
+    shared.add_argument(
+        "--extra",
+        metavar="JSON",
+        help="JSON object deep-merged into the request body, for fields without a flag",
+    )
+    shared.add_argument(
+        "--timeout",
+        type=_positive_float,
+        default=60.0,
+        metavar="SECONDS",
+        help="request timeout (default: 60)",
+    )
+
+    search = commands.add_parser(
+        "search",
+        parents=[shared],
+        help="find pages for a natural-language query",
+        description="Find pages for a natural-language query. Prints highlights by default.",
+    )
+    search.add_argument("query", help="what to look for; full sentences work well")
+    search.add_argument(
+        "-n", "--num", type=_bounded_int(1, 100), default=5, metavar="N",
+        help="number of results, 1-100 (default: 5)",
+    )
+    search.add_argument(
+        "--type", choices=SEARCH_TYPES, default="auto",
+        help="auto: balanced; lite: fastest, cached; deep-lite, deep: slower multi-step research (default: auto)",
+    )
+    search.add_argument("--category", choices=CATEGORIES, help="restrict to one kind of result")
+    search.add_argument(
+        "--include-domain", action="append", metavar="DOMAIN",
+        help="only return results from this domain (repeatable)",
+    )
+    search.add_argument(
+        "--exclude-domain", action="append", metavar="DOMAIN",
+        help="never return results from this domain (repeatable)",
+    )
+    search.add_argument("--after", metavar="DATE", help="published on or after this ISO 8601 date")
+    search.add_argument("--before", metavar="DATE", help="published on or before this ISO 8601 date")
+    search.add_argument("--location", metavar="CC", help="two-letter country code of the searcher, e.g. FI")
+    mode = search.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--highlights", dest="mode", action="store_const", const="highlights",
+        help="query-relevant excerpts per result (default)",
+    )
+    mode.add_argument(
+        "--text", dest="mode", action="store_const", const="text",
+        help="page text per result; combine with --max-chars",
+    )
+    mode.add_argument(
+        "--summary", dest="mode", action="store_const", const="summary",
+        help="an LLM summary per result",
+    )
+    mode.add_argument(
+        "--no-contents", dest="mode", action="store_const", const="none",
+        help="titles and URLs only",
+    )
+    search.add_argument(
+        "--max-chars", type=_bounded_int(0), metavar="N",
+        help="character cap per result for --text or --highlights (0 = no cap)",
+    )
+    search.add_argument(
+        "--max-age", type=_bounded_int(-1), metavar="HOURS",
+        help="accept cached pages up to this old; 0 = always crawl live, -1 = cache only",
+    )
+
+    contents = commands.add_parser(
+        "contents",
+        parents=[shared],
+        help="fetch the contents of known URLs",
+        description="Fetch the contents of known URLs. Prints page text by default.",
+    )
+    contents.add_argument("urls", nargs="+", metavar="url", help="one or more URLs")
+    mode = contents.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--text", dest="mode", action="store_const", const="text",
+        help="page text as markdown (default)",
+    )
+    mode.add_argument(
+        "--highlights", dest="mode", action="store_const", const="highlights",
+        help="key excerpts; focus them with --query",
+    )
+    mode.add_argument(
+        "--summary", dest="mode", action="store_const", const="summary",
+        help="an LLM summary per page; focus it with --query",
+    )
+    contents.add_argument("--query", metavar="Q", help="focus for --highlights or --summary")
+    contents.add_argument(
+        "--max-chars", type=_bounded_int(0), metavar="N",
+        help="character cap per page for --text or --highlights "
+        "(text default: %d, 0 = no cap)" % DEFAULT_CONTENTS_MAX_CHARS,
+    )
+    contents.add_argument(
+        "--max-age", type=_bounded_int(-1), metavar="HOURS",
+        help="accept cached pages up to this old; 0 = always crawl live, -1 = cache only",
+    )
+    contents.add_argument(
+        "--subpages", type=_bounded_int(0), metavar="N",
+        help="also fetch up to N linked subpages per URL",
+    )
+    contents.add_argument(
+        "--subpage-target", action="append", metavar="TERM",
+        help="prefer subpages matching this term (repeatable)",
+    )
+    contents.add_argument(
+        "--links", type=_bounded_int(0), metavar="N",
+        help="list up to N links found on each page",
+    )
+    return parser
+
+
+# --------------------------------------------------------------------------
+# Request bodies
+# --------------------------------------------------------------------------
+
+
+def _capped(max_chars):
+    """Exa's boolean-or-object form for text and highlights."""
+    return {"maxCharacters": max_chars} if max_chars else True
+
+
+def build_search_body(args):
+    query = args.query.strip()
+    if not query:
+        raise UsageError("the query must not be empty")
+    body = {"query": query, "type": args.type, "numResults": args.num}
+    optional = {
+        "category": args.category,
+        "includeDomains": args.include_domain,
+        "excludeDomains": args.exclude_domain,
+        "startPublishedDate": args.after,
+        "endPublishedDate": args.before,
+        "userLocation": args.location,
+    }
+    body.update({key: value for key, value in optional.items() if value})
+
+    mode = args.mode or "highlights"
+    if mode == "none":
+        if args.max_chars is not None or args.max_age is not None:
+            raise UsageError("--max-chars and --max-age need page contents; drop --no-contents")
+        return body
+    if mode == "summary":
+        if args.max_chars is not None:
+            raise UsageError("--max-chars applies to --text or --highlights, not --summary")
+        contents = {"summary": True}
+    else:
+        contents = {mode: _capped(args.max_chars)}
+    if args.max_age is not None:
+        contents["maxAgeHours"] = args.max_age
+    # On /search the content options are nested under "contents".
+    body["contents"] = contents
+    return body
+
+
+def build_contents_body(args):
+    # On /contents the content options are top-level fields.
+    body = {"urls": list(args.urls)}
+    mode = args.mode or "text"
+    if mode == "text":
+        if args.query:
+            raise UsageError("--query applies to --highlights or --summary, not --text")
+        limit = DEFAULT_CONTENTS_MAX_CHARS if args.max_chars is None else args.max_chars
+        body["text"] = _capped(limit)
+    elif mode == "highlights":
+        options = {}
+        if args.query:
+            options["query"] = args.query
+        if args.max_chars:
+            options["maxCharacters"] = args.max_chars
+        body["highlights"] = options or True
+    else:
+        if args.max_chars is not None:
+            raise UsageError("--max-chars applies to --text or --highlights, not --summary")
+        body["summary"] = {"query": args.query} if args.query else True
+
+    if args.max_age is not None:
+        body["maxAgeHours"] = args.max_age
+    if args.subpages is not None:
+        body["subpages"] = args.subpages
+    if args.subpage_target:
+        body["subpageTarget"] = args.subpage_target
+    if args.links is not None:
+        body["extras"] = {"links": args.links}
+    return body
+
+
+def deep_merge(base, extra):
+    """Return base with extra merged in; nested objects merge, the rest is replaced."""
+    merged = dict(base)
+    for key, value in extra.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = deep_merge(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+# --------------------------------------------------------------------------
+# Output
+# --------------------------------------------------------------------------
+
+
+def _one_line(value):
+    if not isinstance(value, str):
+        value = json.dumps(value, ensure_ascii=False)
+    return " ".join(value.split())
+
+
+def _result_lines(result, label, indent):
+    pad = indent + "   "
+    lines = [
+        "%s%s %s" % (indent, label, _one_line(result.get("title") or "(no title)")),
+        "%s%s" % (pad, result.get("url") or result.get("id") or "(no url)"),
+    ]
+    published = (result.get("publishedDate") or "")[:10]
+    meta = " · ".join(part for part in (published, result.get("author")) if part)
+    if meta:
+        lines.append(pad + _one_line(meta))
+    for highlight in result.get("highlights") or []:
+        lines.append("%s> %s" % (pad, _one_line(highlight)))
+    if result.get("summary"):
+        lines.append("%sSummary: %s" % (pad, _one_line(result["summary"])))
+    links = (result.get("extras") or {}).get("links") or []
+    if links:
+        lines.append(pad + "Links:")
+        lines.extend("%s- %s" % (pad, link) for link in links)
+    text = (result.get("text") or "").strip()
+    if text:
+        lines.extend(["", text, ""])
+    for number, subpage in enumerate(result.get("subpages") or [], 1):
+        lines.extend(_result_lines(subpage, "%s%d." % (label, number), pad))
+    return lines
+
+
+def format_results(response):
+    """Render an API response as compact text for an agent's context."""
+    lines = []
+    content = (response.get("output") or {}).get("content")
+    if content is not None:
+        if not isinstance(content, str):
+            content = json.dumps(content, indent=2, ensure_ascii=False)
+        lines.extend(["Answer:", content, ""])
+    for number, result in enumerate(response.get("results") or [], 1):
+        lines.extend(_result_lines(result, "%d." % number, ""))
+        lines.append("")
+
+    compact = []
+    for line in lines:
+        if line == "" and (not compact or compact[-1] == ""):
+            continue
+        compact.append(line)
+    while compact and compact[-1] == "":
+        compact.pop()
+    return "\n".join(compact) + "\n" if compact else ""
+
+
+# --------------------------------------------------------------------------
+# Transport
+# --------------------------------------------------------------------------
+
+
+def _error_message(raw, secret):
+    """Pull a short, single-line message out of an error response body."""
+    # Redact before anything is cut, so a truncated key can never slip through.
+    text = raw.decode("utf-8", errors="replace").replace(secret, "***").strip()
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return _one_line(text)[:200]
+    if isinstance(data, dict):
+        value = data.get("error") or data.get("message")
+        if isinstance(value, dict):
+            value = value.get("message") or json.dumps(value, ensure_ascii=False)
+        if value:
+            return _one_line(str(value))[:500]
+    return _one_line(text)[:200]
+
+
+def make_ssl_context():
+    """Return a verifying TLS context that works on Pythons without a CA bundle.
+
+    The python.org macOS builds ship with no CA certificates until the user
+    runs "Install Certificates.command", so every HTTPS request fails. When
+    Python has no bundle of its own, use the operating system's.
+    """
+    context = ssl.create_default_context()
+    paths = ssl.get_default_verify_paths()
+    if paths.cafile is None and paths.capath is None:
+        for bundle in SYSTEM_CA_BUNDLES:
+            if os.path.exists(bundle):
+                context.load_verify_locations(cafile=bundle)
+                break
+    return context
+
+
+def call_api(path, body, api_key, timeout):
+    """POST body as JSON to the Exa API and return the decoded JSON object."""
+    request = urllib.request.Request(
+        API_BASE + path,
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": USER_AGENT,
+            "x-api-key": api_key,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(
+            request, timeout=timeout, context=make_ssl_context()
+        ) as response:
+            raw = response.read()
+    except urllib.error.HTTPError as error:
+        try:
+            raw = error.read()
+        except (OSError, http.client.HTTPException):
+            raw = b""
+        raise ApiError(_error_message(raw, api_key), status=error.code) from None
+    except urllib.error.URLError as error:
+        raise ApiError("network error: %s" % error.reason) from None
+    except (OSError, http.client.HTTPException) as error:
+        raise ApiError("network error: %s" % (str(error) or type(error).__name__)) from None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        raise ApiError("the API returned a response that is not JSON") from None
+    if not isinstance(data, dict):
+        raise ApiError("the API returned JSON that is not an object")
+    return data
+
+
+# --------------------------------------------------------------------------
+# Entry point
+# --------------------------------------------------------------------------
+
+
+def _say(message):
+    sys.stderr.write("exa: %s\n" % message)
+
+
+def _use_utf8(stream):
+    """Agents often run with LANG=C; always emit UTF-8 rather than crash."""
+    reconfigure = getattr(stream, "reconfigure", None)
+    if reconfigure is not None:
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            pass
+
+
+def _silence_stdout():
+    """After a closed pipe, keep the interpreter's exit flush from complaining."""
+    try:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    except (AttributeError, OSError, ValueError):
+        pass
+
+
+def _parse_extra(text):
+    try:
+        extra = json.loads(text)
+    except ValueError as error:
+        raise UsageError("--extra is not valid JSON: %s" % error)
+    if not isinstance(extra, dict):
+        raise UsageError("--extra must be a JSON object")
+    return extra
+
+
+# What a malformed response makes the formatting code raise.
+SHAPE_ERRORS = (AttributeError, IndexError, KeyError, TypeError, ValueError)
+
+
+def _failure_lines(response):
+    """One line per URL that /contents could not fetch."""
+    statuses = response.get("statuses")
+    lines = []
+    for status in statuses if isinstance(statuses, list) else []:
+        if not isinstance(status, dict) or status.get("status") != "error":
+            continue
+        error = status.get("error")
+        if isinstance(error, dict):
+            tag, code = error.get("tag") or "error", error.get("httpStatusCode")
+        else:
+            tag, code = (_one_line(error) if error else "error"), None
+        lines.append("%s: %s%s" % (status.get("id"), tag, " (%s)" % code if code else ""))
+    return lines
+
+
+def _footer(response, count):
+    footer = "No results" if count == 0 else "%d result%s" % (count, "" if count == 1 else "s")
+    cost = response.get("costDollars")
+    total = cost.get("total") if isinstance(cost, dict) else None
+    if isinstance(total, (int, float)) and not isinstance(total, bool):
+        footer += " · $%.4f" % total
+    return footer
+
+
+def _run(args):
+    if args.command == "search":
+        path, body = "/search", build_search_body(args)
+    else:
+        path, body = "/contents", build_contents_body(args)
+    if args.extra:
+        body = deep_merge(body, _parse_extra(args.extra))
+
+    api_key = (os.environ.get("EXA_API_KEY") or "").strip()
+    if not api_key:
+        _say("EXA_API_KEY is not set in the environment")
+        return 2
+    if not all(33 <= ord(char) <= 126 for char in api_key):
+        # Never echo the value: it would end up in an agent's transcript.
+        _say("EXA_API_KEY is not usable: it contains whitespace or non-ASCII characters")
+        return 2
+
+    try:
+        response = call_api(path, body, api_key, args.timeout)
+    except ApiError as error:
+        message = error.message.replace(api_key, "***")
+        if error.status is not None:
+            message = "HTTP %d: %s" % (error.status, message) if message else "HTTP %d" % error.status
+        _say(message)
+        return 1
+
+    if args.json:
+        text = json.dumps(response, indent=2, ensure_ascii=False) + "\n"
+    else:
+        try:
+            text = format_results(response)
+        except SHAPE_ERRORS:
+            _say("unexpected response shape; retry with --json")
+            return 1
+    results = response.get("results")
+    count = len(results) if isinstance(results, list) else 0
+    failures = _failure_lines(response)
+
+    sys.stdout.write(text)
+    sys.stdout.flush()
+    for line in failures:
+        _say(line)
+    if count == 0 and (failures or args.command == "contents"):
+        if not failures:
+            _say("No results")
+        return 1
+    if not args.json:
+        _say(_footer(response, count))
+    return 0
+
+
+def main(argv=None):
+    _use_utf8(sys.stdout)
+    _use_utf8(sys.stderr)
+    args = build_parser().parse_args(argv)
+    try:
+        return _run(args)
+    except UsageError as error:
+        _say(str(error))
+        return 2
+    except BrokenPipeError:
+        _silence_stdout()
+        return 0
+    except KeyboardInterrupt:
+        _say("interrupted")
+        return 130
+    except Exception as error:  # last resort: no traceback, and nothing that could hold the key
+        _say("unexpected error: %s" % type(error).__name__)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
