@@ -91,3 +91,7 @@ profile.
 ```bash
 uv run python -m unittest discover -s tests
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
