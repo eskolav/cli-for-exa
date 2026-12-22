@@ -320,6 +320,20 @@ def run(*argv, env=None, response=None, error=None, stdout=None):
 
 
 class MainTests(unittest.TestCase):
+    def test_blank_arguments_fail_before_api_call(self):
+        for blank in ("", "  "):
+            cases = [("URL", ["contents", "https://example.org", blank])]
+            for option in ("--include-domain", "--exclude-domain", "--after", "--before", "--location", "--extra"):
+                cases.append((option, ["search", "q", option, blank]))
+            for option in ("--query", "--subpage-target", "--extra"):
+                cases.append((option, ["contents", "https://example.org", option, blank]))
+            for name, argv in cases:
+                with self.subTest(argv=argv):
+                    code, _, err, api = run(*argv)
+                    api.assert_not_called()
+                    self.assertEqual(code, 2)
+                    self.assertIn("exa: " + name, err)
+
     def test_main_search_calls_search_endpoint(self):
         code, out, err, api = run("search", "llm news")
         self.assertEqual(code, 0)
