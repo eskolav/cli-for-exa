@@ -483,6 +483,18 @@ def _footer(response, count):
 
 
 def _run(args):
+    for name in ("urls", "include_domain", "exclude_domain", "after", "before",
+                 "location", "subpage_target", "extra", "query"):
+        if name == "query" and args.command == "search":
+            continue  # build_search_body validates the positional query
+        value = getattr(args, name, None)
+        if value is None:
+            continue
+        values = value if isinstance(value, list) else [value]
+        if any(not item.strip() for item in values):
+            label = "URL" if name == "urls" else "--" + name.replace("_", "-")
+            raise UsageError(label + " must not be empty")
+
     if args.command == "search":
         path, body = "/search", build_search_body(args)
     else:
